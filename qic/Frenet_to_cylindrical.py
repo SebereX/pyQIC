@@ -15,33 +15,74 @@ def _wrap_angle(angle):
     return angle - 2 * np.pi * np.floor((angle + np.pi) / (2 * np.pi))
 
 
-def _solve_surface_point(residual, point, phi_target, nfp):
-    """Solve on the near-axis branch and check the actual surface point.
+def _solve_surface_point(residual, point, phi_target, nfp, nphi=31):
+    """Find a forward intersection, widening the search when necessary.
 
     A wrapped angle jumps at +/-pi. Its sign change alone does not bracket a
     zero. sin(angle_error) is continuous across that cut, but also vanishes on
     the opposite ray; check the returned point to distinguish the two rays.
     ``point(phi0)`` returns R, z, phi and the scale of the summed planar terms.
-    """
-    try:
-        result = root_scalar(
-            lambda phi0: np.sin(residual(phi0)),
-            bracket=(phi_target - 1 / nfp, phi_target + 1 / nfp),
-            xtol=1e-17, rtol=1e-15, maxiter=2000)
-    except ValueError as error:
-        raise RuntimeError(f'Could not bracket surface point at phi={phi_target}') from error
-    if not result.converged or not np.isfinite(result.root):
-        raise RuntimeError(f'Surface root search did not converge at phi={phi_target}')
 
-    R, Z, phi, scale = point(result.root)
-    if (not np.all(np.isfinite([R, Z, phi, scale]))
-            or R <= 32 * np.finfo(float).eps * scale):
-        raise RuntimeError('Surface has undefined toroidal angle on the cylindrical axis or non-finite geometry')
-    if np.cos(_wrap_angle(phi - phi_target)) <= 0:
-        raise RuntimeError('Surface root search converged on the opposite target ray (angular branch cut)')
-    # As in the original, Brent uses interval convergence. Tiny jumps in the
-    # input splines can therefore leave a small, nonzero angular residual.
-    return result.root, R, Z
+    ``1/nfp`` is an initial guess for the search width, not a geometric bound.
+    Expand it up to a full turn. If endpoint signs still miss a bracket (for
+    example because several roots lie inside), scan and refine subintervals.
+    """
+    def checked(phi0):
+        R, Z, phi, scale = point(phi0)
+        regular = (np.all(np.isfinite([R, Z, phi, scale]))
+                   and R > 32 * np.finfo(float).eps * scale)
+        if regular and np.cos(_wrap_angle(phi - phi_target)) > 0:
+            return phi0, R, Z
+
+    def solve(left, right):
+        try:
+            result = root_scalar(
+                lambda phi0: np.sin(residual(phi0)), bracket=(left, right),
+                xtol=1e-17, rtol=1e-15, maxiter=2000)
+        except ValueError:
+            return None
+        if result.converged and np.isfinite(result.root):
+            return checked(result.root)
+
+    # Most near-axis points are cheap: retain the original local interval.
+    # A distant axis footpoint can still land on the requested surface cut.
+    width = min(1 / nfp, np.pi)
+    while width < np.pi:
+        result = solve(phi_target - width, phi_target + width)
+        if result is not None:
+            return result
+        width = min(2 * width, np.pi)
+
+    # The endpoints of a full turn represent the same point, so they generally
+    # have equal signs. Search interior intervals instead of treating that as
+    # evidence that no intersection exists. Resolution follows the input grid.
+    nscan = max(128, 4 * int(nphi) * int(nfp))
+    for refinement in [1, 4]:
+        grid = np.linspace(phi_target - np.pi, phi_target + np.pi, nscan * refinement + 1)
+        R, Z, phi, scale = point(grid)
+        regular = (np.isfinite(R) & np.isfinite(Z) & np.isfinite(phi)
+                   & np.isfinite(scale) & (R > 32 * np.finfo(float).eps * scale))
+        if not np.any(regular):
+            raise RuntimeError('Surface has undefined toroidal angle on the cylindrical axis or non-finite geometry')
+        error = _wrap_angle(phi - phi_target)
+        cross = np.sin(error)
+        candidates = []
+        # Include roots on scan nodes, especially the +/-pi endpoints.
+        rounding = 32 * np.finfo(float).eps * max(1, abs(phi_target))
+        for index in np.flatnonzero(regular & (np.abs(cross) <= rounding)):
+            result = checked(grid[index])
+            if result is not None:
+                candidates.append(result)
+        changes = regular[:-1] & regular[1:] & (cross[:-1] * cross[1:] < 0)
+        for index in np.flatnonzero(changes):
+            result = solve(grid[index], grid[index + 1])
+            if result is not None:
+                candidates.append(result)
+        if candidates:
+            # Multiple intersections are possible. Prefer the one closest to
+            # the requested axis angle, consistent with the local initial guess.
+            return min(candidates, key=lambda result: abs(result[0] - phi_target))
+    raise RuntimeError(f'Could not locate a valid surface intersection over a full toroidal turn at phi={phi_target}')
 
 
 def Frenet_to_cylindrical(self, r, ntheta=20, nphi = None, theta = None, phi = None, parallel = True, verbose = False):
@@ -333,7 +374,8 @@ def Frenet_to_cylindrical_parallel(self, r, theta, phi_conversion, verbose=False
                     tangent_R_spline, tangent_phi_spline, tangent_z_spline,
                     X_spline, Y_spline, Z_spline, order, return_scale=True)
 
-            phi0_solution, final_R, final_z = _solve_surface_point(residual, point, phi_target, nfp)
+            phi0_solution, final_R, final_z = _solve_surface_point(
+                residual, point, phi_target, nfp, self.nphi)
             R_row[j_phi] = final_R
             Z_row[j_phi] = final_z
             phi0_row[j_phi] = phi0_solution
@@ -553,7 +595,7 @@ def Frenet_to_cylindrical_no_parallel(self, r, theta, phi_conversion, verbose=Fa
                         phi0, self, X_spline, Y_spline, Z_spline, return_scale=True)
 
                 phi0_solution, final_R, final_z = _solve_surface_point(
-                    residual, point, phi_target, self.nfp)
+                    residual, point, phi_target, self.nfp, self.nphi)
                 R_2D[j_theta,j_phi] = final_R
                 Z_2D[j_theta,j_phi] = final_z
                 phi0_2D[j_theta,j_phi] = phi0_solution

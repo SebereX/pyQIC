@@ -6,9 +6,16 @@ Only the evaluation and root search are batched; the surface is unchanged.
 
 import numpy as np
 from scipy.interpolate import BSpline
-from scipy.optimize import root_scalar
-
-from .Frenet_to_cylindrical import Frenet_to_cylindrical_residual_func, _wrap_angle
+try:
+    # Public batched root solver in SciPy >= 1.15. Older installations retain
+    # the checked scalar fallback below, without changing the package minimum.
+    from scipy.optimize.elementwise import find_root as _find_root
+except ImportError:
+    _find_root = None
+from .Frenet_to_cylindrical import (
+    Frenet_to_cylindrical_residual_func, Frenet_to_cylindrical_1_point,
+    _solve_surface_point, _wrap_angle,
+)
 from .util_interp import PeriodicSpline
 
 
@@ -94,6 +101,86 @@ def _surface_harmonics(q, r, theta):
     return weights, samples, splines
 
 
+def _batched_fallback(evaluate, targets, rows, nfp, nphi):
+    """Solve difficult points together instead of repeating scalar root calls.
+
+    Inputs index only points that failed local Newton. ``rows`` maps each point
+    to its theta row. Missing solutions remain NaN for the scalar last resort.
+    """
+    solutions = np.full(targets.size, np.nan)
+    if _find_root is None or not targets.size:
+        return solutions
+
+    def residual(angles, cut_angles, theta_rows):
+        position = evaluate(angles, theta_rows)
+        error = _wrap_angle(angles - cut_angles + np.arctan2(position[:, 1], position[:, 0]))
+        return np.sin(error)
+
+    def solve_brackets(indices, lower, upper):
+        result = _find_root(
+            residual, (lower, upper), args=(targets[indices], rows[indices]),
+            tolerances={'xatol': 1e-17, 'xrtol': 1e-15, 'fatol': 0, 'frtol': 0},
+            maxiter=2000)
+        # A sine residual also vanishes on the opposite ray. Only accept finite
+        # points facing the requested cut, just as in the scalar solver.
+        good = np.flatnonzero(result.success & np.isfinite(result.x))
+        indices, roots = indices[good], result.x[good]
+        position = evaluate(roots, rows[indices])
+        error = _wrap_angle(roots - targets[indices] + np.arctan2(position[:, 1], position[:, 0]))
+        forward = np.all(np.isfinite(position), axis=1) & (np.cos(error) > 0)
+        return indices[forward], roots[forward]
+
+    # Match the scalar solver's expanding intervals, but evaluate each stage
+    # for all unresolved points in a few shared spline calls.
+    width = min(1 / nfp, np.pi)
+    while width < np.pi:
+        indices = np.flatnonzero(~np.isfinite(solutions))
+        if not indices.size:
+            return solutions
+        solved, roots = solve_brackets(indices, targets[indices] - width, targets[indices] + width)
+        solutions[solved] = roots
+        width = min(2 * width, np.pi)
+
+    # Full-turn scans depend on theta, not on the target cut. Evaluate one
+    # angular map per unresolved theta row and reuse it for all of that row's
+    # targets. The scan only supplies brackets; final roots use exact splines.
+    nscan = max(128, 4 * int(nphi) * int(nfp))
+    for refinement in [1, 4]:
+        missing = np.flatnonzero(~np.isfinite(solutions))
+        if not missing.size:
+            break
+        grid = np.linspace(0, 2 * np.pi, nscan * refinement + 1)
+        bracket_indices, left, right = [], [], []
+        for row in np.unique(rows[missing]):
+            indices = missing[rows[missing] == row]
+            position = evaluate(grid, np.full(grid.size, row))
+            surface_angle = grid + np.arctan2(position[:, 1], position[:, 0])
+            cross = np.sin(_wrap_angle(surface_angle[:, None] - targets[indices]))
+            changes = (np.isfinite(cross[:-1]) & np.isfinite(cross[1:])
+                       & (cross[:-1] * cross[1:] <= 0))
+            intervals, columns = np.nonzero(changes)
+            points = indices[columns]
+            # Equivalent full-turn brackets are shifted near each target.
+            # The root solver reevaluates the actual shifted angles.
+            midpoint = (grid[intervals] + grid[intervals + 1]) / 2
+            turns = 2 * np.pi * np.rint((targets[points] - midpoint) / (2 * np.pi))
+            bracket_indices.append(points)
+            left.append(grid[intervals] + turns)
+            right.append(grid[intervals + 1] + turns)
+        indices = np.concatenate(bracket_indices)
+        if not indices.size:
+            continue
+        solved, roots = solve_brackets(indices, np.concatenate(left), np.concatenate(right))
+        if solved.size:
+            # Several brackets may yield forward intersections for one target.
+            # Select the closest root using the scalar full-scan convention.
+            order = np.lexsort((np.abs(roots - targets[solved]), solved))
+            first = np.r_[True, solved[order][1:] != solved[order][:-1]]
+            chosen = order[first]
+            solutions[solved[chosen]] = roots[chosen]
+    return solutions
+
+
 def Frenet_to_cylindrical_fast(self, r, ntheta=20, nphi=None, theta=None,
                                phi=None, *, tol=2e-14, maxiter=12):
     """Return ``(R, Z, phi0)`` with shape ``(ntheta, nphi)``.
@@ -102,19 +189,22 @@ def Frenet_to_cylindrical_fast(self, r, ntheta=20, nphi=None, theta=None,
     ``wrap(phi0 - phi + atan2(displacement_phi, R0 + displacement_R))``.
     The original degree-seven splines and signed half-helicity frame are
     preserved; no surface resampling or lower-order interpolation is used.
-    Unconverged points use the reference bracketed scalar solver. Custom
-    theta/phi grids follow ``Frenet_to_cylindrical``'s conventions.
+    Unconverged points use batched bracketed searches and shared full-turn
+    scans. Custom grids follow ``Frenet_to_cylindrical``'s conventions.
 
     Derivatives are analytic for PeriodicSpline objects; arbitrary frame
     callables use a centered difference for Newton's derivative only.
-    ``tol`` is the Newton angular residual tolerance in radians. The fallback
-    follows the reference bracket/interval convergence criterion, including
-    at small discontinuities in smoothed frame callables. A failed fallback
+    ``tol`` is the Newton angular residual tolerance in radians. Bracketed
+    solves also accept interval convergence at tiny spline seam jumps.
+    SciPy >= 1.15 batches these solves; older versions use the scalar path.
+    The checked scalar solver remains the last resort for unresolved points.
+    A failed fallback
     raises ``RuntimeError`` instead of returning an unconverged root.
     Points numerically on the cylindrical axis (undefined toroidal angle) and
-    false bracket convergence on the opposite ray also raise ``RuntimeError``.
-    As in the original, a single-valued near-axis surface is assumed; folded
-    surfaces with several intersections need an explicit branch choice.
+    opposite-ray solutions are rejected. The fallback can find valid remote
+    footpoints even if they lie outside the initial 1/nfp interval. For folded
+    maps, the local solution is preferred; a full-turn scan chooses the nearest
+    forward intersection. This does not guarantee a globally smooth branch.
     The method uses one process, has no JIT startup, and does not cache geometry.
     """
     if not np.isfinite(tol) or tol <= 0 or maxiter < 0:
@@ -204,8 +294,8 @@ def Frenet_to_cylindrical_fast(self, r, ntheta=20, nphi=None, theta=None,
         with np.errstate(divide='ignore', invalid='ignore'):
             slope = 1 + (a * dposition[:, 1] - b * dposition[:, 0]) / (a * a + b * b)
             proposed = current - residual / slope
-        # Keep Newton on the same near-axis branch as the reference bracket.
-        # Invalid or stalled steps leave the active set and use Brent below.
+        # Try Newton locally for speed. This interval is an initial guess, not
+        # a bound on valid footpoints: the fallback below widens the search.
         valid = np.isfinite(proposed) & (proposed >= lower[indices]) & (proposed <= upper[indices])
         active[indices] = ~converged & valid & (proposed != current)
         phi0[indices] = np.where(~converged & valid, proposed, current)
@@ -215,6 +305,13 @@ def Frenet_to_cylindrical_fast(self, r, ntheta=20, nphi=None, theta=None,
     position = evaluate(phi0, theta_rows)
     residual = _wrap_angle(phi0 - target + np.arctan2(position[:, 1], position[:, 0]))
     failed = ~np.isfinite(residual) | (np.abs(residual) > tol)
+    if np.any(failed):
+        indices = np.flatnonzero(failed)
+        roots = _batched_fallback(evaluate, target[indices], theta_rows[indices], self.nfp, self.nphi)
+        solved = np.isfinite(roots)
+        phi0[indices[solved]] = roots[solved]
+        failed[indices[solved]] = False
+        position = evaluate(phi0, theta_rows)
     phi0, failed = phi0.reshape(shape), failed.reshape(shape)
     for j in np.flatnonzero(np.any(failed, axis=1)):
         # Reconstruct the reference X/Y/Z splines only for rows that need a
@@ -225,24 +322,22 @@ def Frenet_to_cylindrical_fast(self, r, ntheta=20, nphi=None, theta=None,
             for coordinate, data in enumerate(row_data)]
         for k in np.flatnonzero(failed[j]):
             phi_target = phi[k]
+
+            def residual(angle):
+                return Frenet_to_cylindrical_residual_func(
+                    angle, phi_target, self, *row_splines)
+
+            def point(angle):
+                return Frenet_to_cylindrical_1_point(
+                    angle, self, *row_splines, return_scale=True)
+
             try:
-                result = root_scalar(
-                    Frenet_to_cylindrical_residual_func,
-                    # The original residual corrects at most one turn. Give
-                    # it a principal target so custom multi-turn grids work.
-                    args=(float(_wrap_angle(phi_target)), self, *row_splines),
-                    bracket=(phi_target - 1 / self.nfp, phi_target + 1 / self.nfp),
-                    xtol=1e-17, rtol=1e-15, maxiter=2000)
-            except ValueError as error:
-                if not np.all(np.isfinite(position[j * phi.size + k])):
-                    raise RuntimeError(
-                        f'Surface has undefined toroidal angle on the cylindrical axis '
-                        f'or non-finite geometry at theta={theta[j]}, phi={phi[k]}') from error
+                solution, _, _ = _solve_surface_point(
+                    residual, point, phi_target, self.nfp, self.nphi)
+            except RuntimeError as error:
                 raise RuntimeError(
-                    f'Could not bracket surface point theta={theta[j]}, phi={phi[k]}') from error
-            if not result.converged:
-                raise RuntimeError(f'Could not convert surface point theta={theta[j]}, phi={phi[k]}')
-            phi0[j, k] = result.root
+                    f'Could not convert surface point theta={theta[j]}, phi={phi[k]}: {error}') from error
+            phi0[j, k] = solution
     if np.any(failed):
         # Match the reference solver's bracket convergence at small seam
         # discontinuities in user-supplied/smoothed frame callables as well.
