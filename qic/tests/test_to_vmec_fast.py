@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from qic import Qic
+from qic.Frenet_to_cylindrical_fast import _wrap_angle
 from qic.to_vmec_fast import _to_Fourier_fast
 from qic.util import to_Fourier
 
@@ -126,3 +127,101 @@ def test_invalid_grids_and_tolerance():
     for kwargs in [{'theta': []}, {'phi': [np.nan]}, {'tol': 0}]:
         with pytest.raises(ValueError):
             q.Frenet_to_cylindrical_fast(.01, **kwargs)
+
+
+def test_local_components_match_cartesian_geometry():
+    """The simplification must hold in every quadrant, not only for A > 0."""
+    rng = np.random.default_rng(42)
+    phi0, target = rng.uniform(-6 * np.pi, 6 * np.pi, size=(2, 10000))
+    a, b = rng.normal(size=(2, phi0.size))
+    # Include the axes and both sides of atan2's cut at negative A.
+    a[:6] = [1, -1, 0, 0, -1, -1]
+    b[:6] = [0, 0, 1, -1, 1e-15, -1e-15]
+    x = a * np.cos(phi0) - b * np.sin(phi0)
+    y = a * np.sin(phi0) + b * np.cos(phi0)
+    cartesian_residual = _wrap_angle(np.arctan2(y, x) - target)
+    local_residual = _wrap_angle(phi0 - target + np.arctan2(b, a))
+    np.testing.assert_allclose(_wrap_angle(local_residual - cartesian_residual),
+                               0, atol=2e-14, rtol=0)
+    np.testing.assert_allclose(np.hypot(a, b), np.hypot(x, y), atol=2e-15, rtol=2e-15)
+
+
+@pytest.mark.parametrize('maxiter', [0, 12])
+def test_angle_seams_and_multiple_turns(maxiter):
+    q = Qic.from_paper('r1 section 5.1', nphi=31)
+    # Exercise Cartesian's +/-pi cut, full turns, and field-period boundaries.
+    centers = np.array([-6 * np.pi, -np.pi, 0, 2 * np.pi / q.nfp,
+                        np.pi, 2 * np.pi, 6 * np.pi])
+    phi = (centers[:, None] + [-1e-10, 0, 1e-10]).ravel()
+    principal_phi = _wrap_angle(phi)
+    theta = [.3, 1.3, 4.7]
+    reference = q.Frenet_to_cylindrical(.04, theta=theta, phi=principal_phi, parallel=False)
+    actual = q.Frenet_to_cylindrical_fast(.04, theta=theta, phi=phi, maxiter=maxiter)
+    np.testing.assert_allclose(actual[:2], reference[:2], atol=3e-12, rtol=3e-12)
+    # phi0 itself follows the caller's turn; compare its offset from the target.
+    np.testing.assert_allclose(actual[2] - phi, reference[2] - principal_phi,
+                               atol=3e-12, rtol=3e-12)
+
+
+def _circular_axis():
+    """Exact circular-axis frame, with X=r*cos(theta) and Y=r*sin(theta)."""
+    q = Qic.from_paper('r1 section 5.1', nfp=1, nphi=31)
+    for name, value in [
+        ('R0_func', 1.), ('Z0_func', 0.),
+        ('normal_R_spline', -1.), ('normal_phi_spline', 0.), ('normal_z_spline', 0.),
+        ('binormal_R_spline', 0.), ('binormal_phi_spline', 0.), ('binormal_z_spline', 1.),
+        ('tangent_R_spline', 0.), ('tangent_phi_spline', 1.), ('tangent_z_spline', 0.),
+    ]:
+        setattr(q, name, q.convert_to_spline(np.full(q.nphi, value)))
+    q.X1c_untwisted = np.ones(q.nphi)
+    q.X1s_untwisted = q.Y1c_untwisted = np.zeros(q.nphi)
+    q.Y1s_untwisted = np.ones(q.nphi)
+    return q
+
+
+def test_near_cylindrical_axis_has_valid_geometry():
+    q = _circular_axis()
+    r = 1 - 1e-12
+    R, Z, phi0 = q.Frenet_to_cylindrical_fast(r, theta=[0.], phi=[0.])
+    np.testing.assert_allclose(R, 1 - r, atol=5e-16, rtol=0)
+    np.testing.assert_allclose(Z, 0, atol=1e-16)
+    np.testing.assert_allclose(phi0, 0, atol=1e-16)
+
+
+@pytest.mark.parametrize('r, message', [(1., 'undefined toroidal angle'),
+                                       (2., 'angular branch cut')])
+def test_singular_and_opposite_ray_are_rejected(r, message):
+    q = _circular_axis()
+    # At r=1, theta=0 the surface reaches R=0. At r=2 it is opposite the
+    # target for every phi0 in the reference bracket; Brent can mistake the
+    # +/-pi residual jump for a root, although the actual angle is pi away.
+    with pytest.raises(RuntimeError, match=message):
+        q.Frenet_to_cylindrical_fast(r, theta=[0.], phi=[0.])
+
+
+@pytest.mark.parametrize('r', [1., 2.])
+def test_original_conversion_rejects_invalid_angle(r):
+    q = _circular_axis()
+    with pytest.raises(RuntimeError):
+        q.Frenet_to_cylindrical(r, theta=[0.], phi=[0.], parallel=False)
+
+
+def test_original_conversion_handles_multiple_turns():
+    q = Qic.from_paper('r1 section 5.1', nphi=31)
+    phi = np.array([-6 * np.pi - .01, -np.pi, .01, np.pi, 6 * np.pi + .01])
+    kwargs = {'theta': [.3, 1.3, 4.7], 'parallel': False}
+    reference = q.Frenet_to_cylindrical_reference(.04, phi=_wrap_angle(phi), **kwargs)
+    actual = q.Frenet_to_cylindrical(.04, phi=phi, **kwargs)
+    np.testing.assert_allclose(actual[:2], reference[:2], atol=3e-12, rtol=3e-12)
+    np.testing.assert_allclose(actual[2] - phi, reference[2] - _wrap_angle(phi),
+                               atol=3e-12, rtol=3e-12)
+
+
+def test_reference_keeps_original_branch_cut_failure():
+    q = _circular_axis()
+    R, Z, phi0 = q.Frenet_to_cylindrical_reference(2., theta=[0.], phi=[0.], parallel=False)
+    # This point is at azimuth pi, although the old solver claims a root near
+    # phi0=0 for target zero. The archived reference deliberately preserves it.
+    assert R[0, 0] == pytest.approx(1.)
+    assert abs(phi0[0, 0]) < 1e-12
+    assert np.cos(phi0[0, 0] + np.pi) < 0

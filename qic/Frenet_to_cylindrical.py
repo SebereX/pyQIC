@@ -9,7 +9,41 @@ from scipy.optimize import root_scalar
 from pathos.multiprocessing import ProcessingPool as Pool
 from tqdm import tqdm
 
-  
+
+def _wrap_angle(angle):
+    """Return an angular difference in [-pi, pi), including multiple turns."""
+    return angle - 2 * np.pi * np.floor((angle + np.pi) / (2 * np.pi))
+
+
+def _solve_surface_point(residual, point, phi_target, nfp):
+    """Solve on the near-axis branch and check the actual surface point.
+
+    A wrapped angle jumps at +/-pi. Its sign change alone does not bracket a
+    zero. sin(angle_error) is continuous across that cut, but also vanishes on
+    the opposite ray; check the returned point to distinguish the two rays.
+    ``point(phi0)`` returns R, z, phi and the scale of the summed planar terms.
+    """
+    try:
+        result = root_scalar(
+            lambda phi0: np.sin(residual(phi0)),
+            bracket=(phi_target - 1 / nfp, phi_target + 1 / nfp),
+            xtol=1e-17, rtol=1e-15, maxiter=2000)
+    except ValueError as error:
+        raise RuntimeError(f'Could not bracket surface point at phi={phi_target}') from error
+    if not result.converged or not np.isfinite(result.root):
+        raise RuntimeError(f'Surface root search did not converge at phi={phi_target}')
+
+    R, Z, phi, scale = point(result.root)
+    if (not np.all(np.isfinite([R, Z, phi, scale]))
+            or R <= 32 * np.finfo(float).eps * scale):
+        raise RuntimeError('Surface has undefined toroidal angle on the cylindrical axis or non-finite geometry')
+    if np.cos(_wrap_angle(phi - phi_target)) <= 0:
+        raise RuntimeError('Surface root search converged on the opposite target ray (angular branch cut)')
+    # As in the original, Brent uses interval convergence. Tiny jumps in the
+    # input splines can therefore leave a small, nonzero angular residual.
+    return result.root, R, Z
+
+
 def Frenet_to_cylindrical(self, r, ntheta=20, nphi = None, theta = None, phi = None, parallel = True, verbose = False):
     """
     Function to convert the near-axis coordinate system to
@@ -43,6 +77,10 @@ def Frenet_to_cylindrical(self, r, ntheta=20, nphi = None, theta = None, phi = N
             Vertical coordinate Z(theta, phi) of the surface in cylindrical coordinates
         phi0_2D : 2D array
             Toroidal angle on the axis corresponding to each (theta, phi) point
+
+    Both paths use checked, bracketed solves. Undefined cylindrical angles and
+    convergence to the opposite ray raise RuntimeError. The pre-fix routine is
+    available as ``Frenet_to_cylindrical_reference`` for comparison.
     """
     # Phi grid
     if phi is not None:
@@ -175,18 +213,13 @@ def Frenet_to_cylindrical_parallel(self, r, theta, phi_conversion, verbose=False
             total_x += Z_at_phi0 * tangent_x
             total_y += Z_at_phi0 * tangent_y
 
-        residual = np.arctan2(total_y, total_x) - phi_target
-        if residual > np.pi:
-            residual -= 2 * np.pi
-        if residual < -np.pi:
-            residual += 2 * np.pi
-        return residual
+        return _wrap_angle(np.arctan2(total_y, total_x) - phi_target)
 
     def Frenet_to_cylindrical_1_point_par(
         phi0, R0_func, Z0_func, normal_R_spline, normal_phi_spline, normal_z_spline,
         binormal_R_spline, binormal_phi_spline, binormal_z_spline,
         tangent_R_spline, tangent_phi_spline, tangent_z_spline,
-        X_spline, Y_spline, Z_spline, order
+        X_spline, Y_spline, Z_spline, order, return_scale=False
     ):
         """
         Computes the cylindrical coordinate components R and Z for an associated point at r > 0.
@@ -226,6 +259,8 @@ def Frenet_to_cylindrical_parallel(self, r, theta, phi_conversion, verbose=False
         total_x = R0_at_phi0 * cosphi0 + X_at_phi0 * normal_x + Y_at_phi0 * binormal_x
         total_y = R0_at_phi0 * sinphi0 + X_at_phi0 * normal_y + Y_at_phi0 * binormal_y
         total_z = z0_at_phi0 + X_at_phi0 * normal_z + Y_at_phi0 * binormal_z
+        scale = (abs(R0_at_phi0) + abs(X_at_phi0) * (abs(normal_R) + abs(normal_phi))
+                 + abs(Y_at_phi0) * (abs(binormal_R) + abs(binormal_phi)))
 
         if order != 'r1':
             tangent_R = tangent_R_spline(phi0)
@@ -238,10 +273,13 @@ def Frenet_to_cylindrical_parallel(self, r, theta, phi_conversion, verbose=False
             total_x += Z_at_phi0 * tangent_x
             total_y += Z_at_phi0 * tangent_y
             total_z += Z_at_phi0 * tangent_z
+            scale += abs(Z_at_phi0) * (abs(tangent_R) + abs(tangent_phi))
 
-        total_R = np.sqrt(total_x ** 2 + total_y ** 2)
+        total_R = np.hypot(total_x, total_y)
         total_phi = np.arctan2(total_y, total_x)
 
+        if return_scale:
+            return total_R, total_z, total_phi, scale
         return total_R, total_z, total_phi
 
     def process_theta(j_theta):
@@ -280,28 +318,22 @@ def Frenet_to_cylindrical_parallel(self, r, theta, phi_conversion, verbose=False
 
         for j_phi in range(nphi_conversion):
             phi_target = phi_conversion[j_phi]
-            phi0_rootSolve_min = phi_target - 1.0 / nfp
-            phi0_rootSolve_max = phi_target + 1.0 / nfp
-            res = root_scalar(
-                Frenet_to_cylindrical_residual_func_par,
-                xtol=1e-17,
-                rtol=1e-15,
-                maxiter=2000,
-                args=(
+
+            def residual(phi0):
+                return Frenet_to_cylindrical_residual_func_par(
+                    phi0,
                     phi_target, R0_func, normal_R_spline, normal_phi_spline, binormal_R_spline, binormal_phi_spline,
-                    tangent_R_spline, tangent_phi_spline, X_spline, Y_spline, Z_spline, order),
-                # bracket=[phi0_rootSolve_min, phi0_rootSolve_max],
-                x0=phi_target,
-                x1 = phi_target + 0.1
-            )
-            phi0_solution = res.root
-            final_R, final_z, _ = final_R, final_z, final_phi = Frenet_to_cylindrical_1_point_par(
-                    phi0_solution, R0_func, Z0_func,
+                    tangent_R_spline, tangent_phi_spline, X_spline, Y_spline, Z_spline, order)
+
+            def point(phi0):
+                return Frenet_to_cylindrical_1_point_par(
+                    phi0, R0_func, Z0_func,
                     normal_R_spline, normal_phi_spline, normal_z_spline,
                     binormal_R_spline, binormal_phi_spline, binormal_z_spline,
                     tangent_R_spline, tangent_phi_spline, tangent_z_spline,
-                    X_spline, Y_spline, Z_spline, order
-                )
+                    X_spline, Y_spline, Z_spline, order, return_scale=True)
+
+            phi0_solution, final_R, final_z = _solve_surface_point(residual, point, phi_target, nfp)
             R_row[j_phi] = final_R
             Z_row[j_phi] = final_z
             phi0_row[j_phi] = phi0_solution
@@ -377,13 +409,9 @@ def Frenet_to_cylindrical_residual_func(phi0, phi_target, qic, X_spline, Y_splin
         total_x = total_x + Z_at_phi0 * tangent_x
         total_y = total_y + Z_at_phi0 * tangent_y
 
-    Frenet_to_cylindrical_residual = np.arctan2(total_y, total_x) - phi_target
-    # We expect the residual to be less than pi in absolute value, so if it is not, the reason must be the branch cut:
-    if (Frenet_to_cylindrical_residual >  np.pi): Frenet_to_cylindrical_residual = Frenet_to_cylindrical_residual - 2*np.pi
-    if (Frenet_to_cylindrical_residual < -np.pi): Frenet_to_cylindrical_residual = Frenet_to_cylindrical_residual + 2*np.pi
-    return Frenet_to_cylindrical_residual
+    return _wrap_angle(np.arctan2(total_y, total_x) - phi_target)
 
-def Frenet_to_cylindrical_1_point(phi0, qic, X_spline, Y_spline, Z_spline):
+def Frenet_to_cylindrical_1_point(phi0, qic, X_spline, Y_spline, Z_spline, return_scale=False):
     """
     This function takes a point on the magnetic axis with a given
     toroidal angle phi0 and computes the cylindrical coordinate
@@ -415,6 +443,8 @@ def Frenet_to_cylindrical_1_point(phi0, qic, X_spline, Y_spline, Z_spline):
     total_y = R0_at_phi0 * sinphi0 + X_at_phi0 * normal_y + Y_at_phi0 * binormal_y
 
     total_z = z0_at_phi0           + X_at_phi0 * normal_z + Y_at_phi0 * binormal_z
+    scale = (abs(R0_at_phi0) + abs(X_at_phi0) * (abs(normal_R) + abs(normal_phi))
+             + abs(Y_at_phi0) * (abs(binormal_R) + abs(binormal_phi)))
 
     if qic.order != 'r1':
         tangent_R   = qic.tangent_R_spline(phi0)
@@ -427,10 +457,13 @@ def Frenet_to_cylindrical_1_point(phi0, qic, X_spline, Y_spline, Z_spline):
         total_x = total_x + Z_at_phi0 * tangent_x
         total_y = total_y + Z_at_phi0 * tangent_y
         total_z = total_z + Z_at_phi0 * tangent_z
+        scale += abs(Z_at_phi0) * (abs(tangent_R) + abs(tangent_phi))
 
-    total_R = np.sqrt(total_x * total_x + total_y * total_y)
+    total_R = np.hypot(total_x, total_y)
     total_phi=np.arctan2(total_y, total_x)
 
+    if return_scale:
+        return total_R, total_z, total_phi, scale
     return total_R, total_z, total_phi
     
 def Frenet_to_cylindrical_no_parallel(self, r, theta, phi_conversion, verbose=False):
@@ -511,13 +544,16 @@ def Frenet_to_cylindrical_no_parallel(self, r, theta, phi_conversion, verbose=Fa
             for j_phi in range(nphi_conversion):
                 # Solve for the phi0 such that r0 + X n + Y b has the desired phi
                 phi_target = phi_conversion[j_phi]
-                phi0_rootSolve_min = phi_target - 1.0 / self.nfp
-                phi0_rootSolve_max = phi_target + 1.0 / self.nfp
-                res = root_scalar(Frenet_to_cylindrical_residual_func, xtol=1e-17, rtol=1e-15, maxiter=2000,\
-                                args=(phi_target, self, X_spline, Y_spline, Z_spline), bracket=[phi0_rootSolve_min, phi0_rootSolve_max], \
-                                x0=phi_target)
-                phi0_solution = res.root
-                final_R, final_z, _ = Frenet_to_cylindrical_1_point(phi0_solution, self, X_spline, Y_spline, Z_spline)
+                def residual(phi0):
+                    return Frenet_to_cylindrical_residual_func(
+                        phi0, phi_target, self, X_spline, Y_spline, Z_spline)
+
+                def point(phi0):
+                    return Frenet_to_cylindrical_1_point(
+                        phi0, self, X_spline, Y_spline, Z_spline, return_scale=True)
+
+                phi0_solution, final_R, final_z = _solve_surface_point(
+                    residual, point, phi_target, self.nfp)
                 R_2D[j_theta,j_phi] = final_R
                 Z_2D[j_theta,j_phi] = final_z
                 phi0_2D[j_theta,j_phi] = phi0_solution

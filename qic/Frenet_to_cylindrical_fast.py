@@ -8,17 +8,8 @@ import numpy as np
 from scipy.interpolate import BSpline
 from scipy.optimize import root_scalar
 
-from .Frenet_to_cylindrical import Frenet_to_cylindrical_residual_func
+from .Frenet_to_cylindrical import Frenet_to_cylindrical_residual_func, _wrap_angle
 from .util_interp import PeriodicSpline
-
-
-def _wrap_angle(angle):
-    """Return an angular difference in [-pi, pi), including multi-turn inputs.
-
-    Subtracting complete turns leaves small differences unchanged, avoiding
-    the cancellation of adding and then subtracting pi near a root.
-    """
-    return angle - 2 * np.pi * np.floor((angle + np.pi) / (2 * np.pi))
 
 
 class _SplineBundle:

@@ -12,6 +12,7 @@ timings as well as medians, machine details, and numerical differences.
 
 import argparse
 import contextlib
+from copy import copy
 import io
 import json
 import os
@@ -54,12 +55,17 @@ def main():
         'platform': platform.platform(), 'cpu_count': os.cpu_count(),
         'blas_threads': os.environ.get('OPENBLAS_NUM_THREADS'),
         'ntheta': args.ntheta, 'repeats': args.repeats,
+        'baseline': 'Frenet_to_cylindrical_reference (unmodified pre-fix implementation)',
         'note': 'Downloads and Qic construction excluded. Fast warmup excluded; no JIT or persistent geometry cache.'},
         'cases': []}
     with tempfile.TemporaryDirectory(prefix='pyqic-vmec-bench-') as tmp:
         for name in args.cases:
             kwargs = {} if args.nphi is None else {'nphi': args.nphi}
             q = Qic.from_db(name, online=True, **kwargs)
+            # Keep historical timings comparable after safety fixes to the
+            # normal API. A separate instance also keeps Fourier state apart.
+            reference_q = copy(q)
+            reference_q.Frenet_to_cylindrical = reference_q.Frenet_to_cylindrical_reference
             for r in args.radii:
                 row = {'name': name, 'r': r, 'nphi': int(q.nphi), 'nfp': int(q.nfp),
                        'order': q.order, 'half_helicity': bool(q.flag_half), 'lasym': bool(q.lasym)}
@@ -68,9 +74,9 @@ def main():
                 # the speed of the root search can be compared independently
                 # of Fourier conversion, provenance lookup and file writing.
                 reference, row['conversion_parallel'] = timed(
-                    lambda: q.Frenet_to_cylindrical(r, args.ntheta), args.repeats)
+                    lambda: reference_q.Frenet_to_cylindrical(r, args.ntheta), args.repeats)
                 serial, row['conversion_serial'] = timed(
-                    lambda: q.Frenet_to_cylindrical(r, args.ntheta, parallel=False), args.repeats)
+                    lambda: reference_q.Frenet_to_cylindrical(r, args.ntheta, parallel=False), args.repeats)
                 fast, row['conversion_fast'] = timed(
                     lambda: q.Frenet_to_cylindrical_fast(r, args.ntheta), args.repeats)
                 row['max_abs_error_vs_parallel'] = {
@@ -82,11 +88,9 @@ def main():
                 params = {'ntor': min(int(q.nphi / 2), 100)}
                 with contextlib.redirect_stdout(io.StringIO()):
                     _, row['export_original'] = timed(
-                        lambda: q.to_vmec(Path(tmp) / 'input.original', r=r,
+                        lambda: reference_q.to_vmec(Path(tmp) / 'input.original', r=r,
                                           ntheta=args.ntheta, params=dict(params)), args.repeats)
-                old_modes = {key: np.copy(getattr(q, key)) for key in ['RBC', 'RBS', 'ZBC', 'ZBS']}
-                # Export overwrites q's Fourier arrays: save the reference
-                # coefficients before calling the fast exporter on the same q.
+                old_modes = {key: np.copy(getattr(reference_q, key)) for key in ['RBC', 'RBS', 'ZBC', 'ZBS']}
                 _, row['export_fast'] = timed(
                     lambda: q.to_vmec_fast(Path(tmp) / 'input.fast', r=r,
                                            ntheta=args.ntheta, params=params), args.repeats)
