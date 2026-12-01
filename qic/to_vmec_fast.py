@@ -1,0 +1,211 @@
+"""Accelerated VMEC export; the reference exporter in to_vmec.py is unchanged."""
+
+from datetime import datetime
+from importlib.metadata import PackageNotFoundError, metadata
+from pathlib import Path
+import subprocess
+
+import numpy as np
+
+from .util import mu0
+
+
+def _installation_info():
+    """Read provenance without starting a pip interpreter for every export."""
+    directory = Path(__file__).resolve().parent
+
+    def git(*args):
+        # -C avoids changing the working directory of the calling application.
+        return subprocess.check_output(
+            ['git', '-C', str(directory), *args],
+            stderr=subprocess.DEVNULL, text=True).strip()
+
+    try:
+        return (git('config', '--get', 'remote.origin.url'),
+                git('rev-parse', '--abbrev-ref', 'HEAD'), git('rev-parse', 'HEAD'))
+    except (OSError, subprocess.CalledProcessError):
+        # Installed wheels may have package metadata but no git checkout.
+        try:
+            url = metadata('qicna').get('Home-page', 'unknown')
+        except PackageNotFoundError:
+            url = 'unknown'
+        return url, 'unknown', 'unknown'
+
+
+def _to_Fourier_fast(R, Z, nfp, mpol, ntor, lasym):
+    """FFT equivalent of util.to_Fourier, including its mode conventions.
+
+    R and Z use uniform grids over one theta turn and one field period.
+    The FFT uses sample indices, so nfp is already accounted for by that grid.
+    Output arrays have axes (toroidal mode n, poloidal mode m).
+    """
+    ntheta, nphi = R.shape
+    m = np.arange(mpol + 1)
+    n = np.arange(-ntor, ntor + 1)
+    factor = np.full((n.size, m.size), 2.0)
+
+    # Real sine/cosine coefficients normally combine two complex FFT modes.
+    # At a Nyquist mode those modes coincide, so do not double that coefficient.
+    if ntheta % 2 == 0:
+        factor[:, m == ntheta // 2] *= 0.5
+    if nphi % 2 == 0:
+        factor[np.abs(n) == nphi // 2, :] *= 0.5
+
+    # The reference stores m=0 only for positive n, plus the mean at n=0.
+    factor[n <= 0, 0] = 0
+
+    # VMEC uses m*theta - n*nfp*phi, hence FFT indices (m, -n). Modulo also
+    # preserves the reference's aliasing when requested modes exceed the grid.
+    m_index = m[None, :] % ntheta
+    n_index = -n[:, None] % nphi
+    r_modes = (np.fft.fft2(R) / R.size)[m_index, n_index] * factor
+    z_modes = (np.fft.fft2(Z) / Z.size)[m_index, n_index] * factor
+    # FFT uses exp(-i*angle): cosine is the real part, sine minus the imaginary.
+    RBC, RBS = r_modes.real.copy(), -r_modes.imag.copy()
+    ZBC, ZBS = z_modes.real.copy(), -z_modes.imag.copy()
+    RBC[ntor, 0], ZBC[ntor, 0] = np.mean(R), np.mean(Z)
+    if not lasym:
+        RBS, ZBC = 0, 0  # Keep the reference API's scalar zeros for symmetry.
+    return RBC, RBS, ZBC, ZBS
+
+
+def _format_array(values):
+    """Write Fortran-readable numbers for pressure, current and axis arrays."""
+    return ' '.join(f'{float(value):.16e}' for value in values)
+
+
+def to_vmec_fast(self, filename, r=0.1, params=None, ntheta=20, ntorMax=14,
+                 B_scale=1.0, extra_comments=None):
+    """Write a VMEC input using batched surface conversion and an FFT.
+
+    Arguments, namelist settings and stored RBC/RBS/ZBC/ZBS attributes follow
+    to_vmec. ``params`` overrides VMEC defaults without modifying the caller's
+    dictionary. Geometry is rebuilt on every call, including after changes to
+    radius or configuration; no multiprocessing or JIT compilation is needed.
+
+    See to_vmec for the radius, resolution, scaling and comment arguments.
+    """
+    # These are the same defaults as to_vmec. A fresh dictionary also avoids
+    # sharing mutable default lists or adding entries to the caller's params.
+    settings = {
+        'mpol': min(ntheta // 2, 100),
+        'ntor': min(self.nphi // 2, 100),
+        'delt': 0.9,
+        'nstep': 200,
+        'tcon0': 2.0,
+        'ns_array': [16, 49, 101],
+        'ftol_array': [1e-14, 1e-13, 1e-13],
+        'niter_array': [2000, 2000, 2000],
+        'precon_type': 'NONE',
+        'precon_thresh': 1e-30,
+    }
+    if params is not None:
+        settings.update(params)
+    mpol, ntor = int(settings['mpol']), int(settings['ntor'])
+    lasym = settings.get('lasym', self.lasym)
+
+    # Convert at fixed off-axis cylindrical phi, then apply VMEC's Fourier
+    # conventions. These are the two computational changes to the exporter.
+    R, Z, _ = self.Frenet_to_cylindrical_fast(r, ntheta)
+    RBC, RBS, ZBC, ZBS = _to_Fourier_fast(R, Z, self.nfp, mpol, ntor, self.lasym)
+    phiedge = np.pi * r * r * self.spsi * self.Bbar * B_scale
+    pressure = -self.p2 * r * r
+    curtor = 2 * np.pi / mu0 * self.I2 * r * r
+    remote_url, branch, commit = _installation_info()
+    now = datetime.now().astimezone()
+
+    # Build the same namelist sections as to_vmec and write them once. Keeping
+    # this writer separate lets the original exporter remain a stable reference.
+    lines = [
+        f'! This &INDATA namelist was generated by pyQIC: {remote_url}',
+        f'! The current branch is {branch} and commit {commit}',
+        f'! Date: {now:%B %d, %Y}, Time: {now:%H:%M:%S} UTC{now:%z}',
+    ]
+    if self.omn:
+        lines += [
+            f'! Near-axis parameters:  radius r = {r}, '
+            f'dbar_in = {isinstance(self.d_over_curvature_in, dict)}, '
+            f'd_in = {isinstance(self.d_in, dict)}',
+            f'! nphi = {self.nphi}, order = {self.order}, sigma0 = {self.sigma0}, '
+            f'I2 = {self.I2}, Bbar = {np.mean(self.Bbar)}',
+            f'! Frenet = {self.frenet}, differentiation scheme = {self.diff_order}',
+        ]
+    else:
+        lines += [
+            f'! Near-axis parameters:  radius r = {r}, etabar = {self.etabar}',
+            f'! nphi = {self.nphi}, order = {self.order}, sigma0 = {self.sigma0}, '
+            f'I2 = {self.I2}, B0 = {np.mean(self.Bbar)}',
+        ]
+    if extra_comments is not None:
+        lines.append(f'! {extra_comments}')
+    lines += [
+        f'! Resolution parameters: ntheta = {ntheta}, mpol = {mpol}, ntor = {ntor}',
+        '!----- Runtime Parameters -----',
+        '&INDATA',
+        f"  DELT = {settings['delt']}",
+        f"  NSTEP = {settings['nstep']}",
+        f"  TCON0 = {settings['tcon0']}",
+        f"  NS_ARRAY = {str(settings['ns_array'])[1:-1]}",
+        f"  FTOL_ARRAY = {str(settings['ftol_array'])[1:-1]}",
+        f"  NITER_ARRAY = {str(settings['niter_array'])[1:-1]}",
+    ]
+    if 'lbsubs' in settings:
+        lines.append(f"  LBSUBS = {settings['lbsubs']}")
+    lines += [
+        f"  PRECON_TYPE = '{settings['precon_type']}'",
+        f"  PREC2D_THRESHOLD = {settings['precon_thresh']}",
+    ]
+    if 'pre_niter' in settings:
+        lines.append(f"  PRE_NITER = {settings['pre_niter']}")
+    lines += [
+        '!----- Grid Parameters -----',
+        f'  LASYM = {lasym}',
+        f'  NFP = {self.nfp}',
+        f'  MPOL = {mpol}',
+        f'  NTOR = {min(ntor, ntorMax)}',
+        f'  PHIEDGE = {phiedge}',
+        '!----- Pressure Parameters -----',
+        '  PRES_SCALE = 1',
+        "  PMASS_TYPE = 'power_series'",
+        f'  AM = {_format_array([pressure, -pressure])}',
+        '!----- Free Boundary Parameters -----',
+        '  LFREEB = F',
+        '!----- Current/Iota Parameters -----',
+        f'  CURTOR = {curtor}',
+        '  NCURR = 1',
+        "  PCURR_TYPE = 'power_series'",
+        f'  AC = {_format_array([1])}',
+        '!----- Axis Parameters -----',
+    ]
+
+    # At m=0 VMEC's sin(m*theta - n*phi) reverses the input axis sine signs.
+    Raxis, Zaxis = self.Raxis['input_value'], self.Zaxis['input_value']
+    lines.append(f"  RAXIS_CC = {_format_array(Raxis['cos'][:ntor + 1])}")
+    if lasym:
+        lines += [
+            f"  RAXIS_CS = {_format_array(-np.asarray(Raxis['sin'][:ntor + 1]))}",
+            f"  ZAXIS_CC = {_format_array(Zaxis['cos'][:ntor + 1])}",
+        ]
+    lines.append(f"  ZAXIS_CS = {_format_array(-np.asarray(Zaxis['sin'][:ntor + 1]))}")
+    lines.append('!----- Boundary Parameters -----')
+    for m in range(mpol + 1):
+        for n in range(-ntor, ntor + 1):
+            r_cos, z_sin = RBC[n + ntor, m], ZBS[n + ntor, m]
+            if r_cos == 0 and z_sin == 0:
+                continue
+            mode = f'({n:03d},{m:03d})'
+            lines.append(f'  RBC{mode} = {r_cos:+.16e},    ZBS{mode} = {z_sin:+.16e}')
+            if lasym:
+                # LASYM may be requested for a symmetric configuration, in
+                # which case emit explicit zeros for its asymmetric modes.
+                r_sin = RBS[n + ntor, m] if self.lasym else 0.0
+                z_cos = ZBC[n + ntor, m] if self.lasym else 0.0
+                lines.append(f'  RBS{mode} = {r_sin:+.16e},    ZBC{mode} = {z_cos:+.16e}')
+    lines.append('/')
+    with open(filename, 'w') as file:
+        file.write('\n'.join(lines) + '\n')
+
+    # Public Qic arrays use (m, n), while the Fourier helper returns (n, m).
+    self.RBC, self.ZBS = RBC.T, ZBS.T
+    self.RBS = RBS.T if self.lasym else RBS
+    self.ZBC = ZBC.T if self.lasym else ZBC

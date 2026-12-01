@@ -38,10 +38,12 @@ class Qic():
     from .plot import plot, plot_boundary, get_boundary, plot_boundary_cartesians, get_boundary_cartesians, B_fieldline, B_contour, plot_axis, B_densityplot, plot_3d, plot_and_crop_config_3D_nice, get_boundary_shape
     from .fourier_interpolation import fourier_interpolation
     from .Frenet_to_cylindrical import Frenet_to_cylindrical, to_RZ
+    from .Frenet_to_cylindrical_fast import Frenet_to_cylindrical_fast
     from .Frenet_to_normal_frame import Frenet_to_normal_frame, Frenet_to_normal_frame_no_parallel
     from .optimize_nae import optimise_params, min_geo_qi_consistency
     from .shape_gradient import mag_well_reshape, minimal_reshape, compute_L_F_matrices, compute_sensitivity_Shafranov_shift
     from .to_vmec import to_vmec
+    from .to_vmec_fast import to_vmec_fast
     from .to_gvec import to_gvec, plot_cross_sections_gframe
     from .util import B_mag, to_Fourier_cartesian
     from .util_interp import convert_to_spline
